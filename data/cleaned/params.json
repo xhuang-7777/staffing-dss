@@ -1,0 +1,51 @@
+{
+  "efficiency_crew_avg": {
+    "min": 925,
+    "mode": 1137,
+    "max": 1294,
+    "method": "P5 / histogram peak / P95 of (parcels / active stations) per busy hour",
+    "n_samples": 83,
+    "note": "use this in the simulation: one draw = the whole crew's average for the shift"
+  },
+  "efficiency_individual": {
+    "min": 631,
+    "mode": 1141,
+    "max": 1661,
+    "method": "P5 / histogram peak / P95 of parcels per station per busy hour",
+    "n_samples": 2307
+  },
+  "shift_volume": {
+    "morning": {
+      "min": 191475,
+      "mode": 225019,
+      "max": 246080,
+      "n_shifts": 6,
+      "n_complete": 3,
+      "range_from": "observed min/max"
+    },
+    "mid": {
+      "min": 159728,
+      "mode": 214607,
+      "max": 237768,
+      "n_shifts": 1,
+      "n_complete": 1,
+      "range_from": "pooled spread x0.74-x1.11 (only 1 usable shift)"
+    },
+    "night": {
+      "min": 201748,
+      "mode": 271064,
+      "max": 300318,
+      "n_shifts": 7,
+      "n_complete": 1,
+      "range_from": "observed min/max"
+    },
+    "method": "min / median / max of shift volume on shifts with >= 50% data coverage and no unplanned downtime; partial shifts extrapolated by coverage. Sorter throughput, NOT true demand -> replace with WMS volume when available"
+  },
+  "sorter_capacity_parcels_per_hour": {
+    "max_observed": 39477,
+    "p95_busy": 37904,
+    "median_busy": 33411
+  },
+  "exception_rate": 0.0264,
+  "induction_stations": 30
+}
