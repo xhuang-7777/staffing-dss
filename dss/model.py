@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from scipy.optimize import brentq
+from scipy.optimize import brentq, minimize_scalar
 
 ATTRS = ("cost", "overtime", "utilization")
 LABELS = {"cost": "Labor cost", "overtime": "Overtime", "utilization": "Labor utilization"}
@@ -141,6 +141,23 @@ def fit_risk_parameter(z_ce: float) -> float:
     if abs(z_ce - 0.5) < 1e-4:
         return 0.0
     return brentq(lambda a: float(exp_utility(z_ce, a)) - 0.5, -60.0, 60.0)
+
+
+def exp_utility_inv(u: float, a: float) -> float:
+    """z such that exp_utility(z, a) = u."""
+    if abs(a) < 1e-6:
+        return float(u)
+    return float(-np.log(1.0 - u * (1.0 - np.exp(-a))) / a)
+
+
+def fit_risk_parameter_points(zs, us) -> tuple[float, float]:
+    """Least-squares fit of a to several assessed points (z_i, u_i), e.g. the 0.25 / 0.5 /
+    0.75 certainty equivalents. Returns (a, largest |u(z_i) - u_i|)."""
+    zs, us = np.asarray(zs, dtype=float), np.asarray(us, dtype=float)
+    res = minimize_scalar(lambda a: float(np.sum((exp_utility(zs, a) - us) ** 2)),
+                          bounds=(-30.0, 30.0), method="bounded")
+    a = float(res.x) if abs(res.x) > 1e-3 else 0.0
+    return a, float(np.max(np.abs(exp_utility(zs, a) - us)))
 
 
 def risk_attitude(a: float) -> str:
