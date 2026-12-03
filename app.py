@@ -12,11 +12,25 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from dss.model import (ATTRS, LABELS, SHIFT_PRESETS, Scenario, ahp_weights, attribute_ranges,
-                       exp_utility, expected_attr_utilities, fit_risk_parameter, from_z,
-                       load_params, pairwise_matrix, risk_attitude, simulate, stable_interval,
-                       to_z, utilities, weight_sweep)
+                       exp_utility, exp_utility_inv, expected_attr_utilities, fit_risk_parameter,
+                       fit_risk_parameter_points, from_z, load_params, pairwise_matrix,
+                       risk_attitude, simulate, stable_interval, to_z, utilities, weight_sweep)
 
 st.set_page_config(page_title="Staffing Advisor", page_icon="📦", layout="wide")
+
+# layout fixes for narrow columns: let segmented buttons wrap instead of being clipped,
+# let metric labels wrap instead of "Finishes on ti…", keep AHP labels on one line
+st.markdown("""<style>
+[data-testid="stButtonGroup"] > div { overflow: visible; }
+[data-testid="stButtonGroup"] button { flex: 1 1 auto; min-width: 0; padding-left: 6px; padding-right: 6px; }
+[data-testid="stButtonGroup"] button p { white-space: normal; line-height: 1.15; }
+[data-testid="stMetricValue"] { font-size: clamp(1.5rem, 2.3vw, 2.25rem); }
+[data-testid="stMetricValue"] > div { overflow: visible; }
+[data-testid="stMetricLabel"] [data-testid="stMarkdownContainer"],
+[data-testid="stMetricLabel"] p { white-space: normal; overflow: visible; }
+[class*="st-key-ahp_"] button { padding-left: 2px; padding-right: 2px; }
+.ahp-lbl { font-weight: 600; white-space: nowrap; font-size: 0.95rem; }
+</style>""", unsafe_allow_html=True)
 
 PARAMS, PARAMS_FROM_FILE = load_params(Path(__file__).parent / "data" / "cleaned" / "params.json")
 STATIONS = int(PARAMS.get("induction_stations", 30))
@@ -55,6 +69,7 @@ SHORT = {"cost": "Cost", "overtime": "Overtime", "utilization": "Utilization"}
 RISK_LEVELS = {"Take a chance": 0.62, "Average is fine": 0.50, "Be careful": 0.38,
                "Be very careful": 0.26}
 RISK_DEFAULT = "Average is fine"
+TIE_POINTS = 1.0          # options scoring within this of the best are flagged as a close call
 PAIRS = [("cost", "overtime"), ("cost", "utilization"), ("overtime", "utilization")]
 
 
@@ -77,8 +92,8 @@ if "initialized" not in st.session_state:
         initialized=True, shift_preset=list(SHIFT_PRESETS)[0], break_hours=0.5, ot_mult=1.5,
         ot_allow=1.0, eff_min=int(e["min"]), eff_mode=int(e["mode"]), eff_max=int(e["max"]),
         capacity=int(PARAMS["sorter_capacity_parcels_per_hour"]["max_observed"]),
-        staff_min=20, staff_max=min(30, STATIONS), staff_step=2, threshold=80, n_sims=10_000,
-        seed=42)
+        staff_min=20, staff_max=min(30, STATIONS), staff_step=1, threshold=80,
+        hard_target=False, ce_three=False, n_sims=10_000, seed=42)
     apply_preset()
 ss = st.session_state
 
@@ -114,6 +129,9 @@ with sb.expander("Options & on-time target"):
     c3.selectbox("Step", [1, 2, 3, 5], key="staff_step")
     st.slider("On-time target (%)", 50, 99, key="threshold",
               help="Options finishing on time less often than this are flagged.")
+    st.checkbox("Only recommend options that meet the on-time target", key="hard_target",
+                help="Off: the target is a warning only, and the best score wins. "
+                     "On: options below the target are ruled out first (if any option meets it).")
 
 # ================================================================ header
 st.title("📦 Staffing Advisor")
@@ -195,18 +213,50 @@ with left:
     with st.expander("Fine-tune: the exact coin-flip questions & your utility curves"):
         st.caption("Certainty-equivalent method. Your button choice sets the starting answer; "
                    "the curve is fitted so that u(your answer) = 0.5. Best outcome on the right.")
+        st.checkbox("Also ask the two in-between questions (the 25% and 75% points), "
+                    "and fit the curve through all three answers", key="ce_three")
+
+        def snap(v_disp, u, a_, b_):
+            lo_, hi_ = sorted((a_, b_))
+            return float(min(max(round(v_disp / u["step"]) * u["step"], lo_), hi_))
+
         for attr in ATTRS:
             worst, best = ranges[attr]
             u = UNIT[attr]
             lo, hi = sorted((worst * u["scale"], best * u["scale"]))
             z0 = RISK_LEVELS[choice_of[attr]]
-            default = round(from_z(z0, worst, best) * u["scale"] / u["step"]) * u["step"]
-            default = float(min(max(default, lo), hi))
+            default = snap(from_z(z0, worst, best) * u["scale"], u, lo, hi)
             st.markdown(QUESTIONS[attr].format(best=fmt(attr, best), worst=fmt(attr, worst)))
             val = st.slider(f"Sure {LABELS[attr].lower()}", float(lo), float(hi), value=default,
                             step=u["step"], format=u["slider"],
                             key=f"ce_{attr}_{choice_of[attr]}_{lo:.2f}_{hi:.2f}")
-            a = fit_risk_parameter(float(to_z(val / u["scale"], worst, best)))
+            z50 = float(to_z(val / u["scale"], worst, best))
+            a = fit_risk_parameter(z50)
+            pts_x, pts_y = [val], [0.5]
+            best_d, worst_d = best * u["scale"], worst * u["scale"]
+            if ss.ce_three and min(abs(val - best_d), abs(val - worst_d)) >= u["step"]:
+                extra = {}
+                for p_u, other, txt in ((0.75, best_d, "best"), (0.25, worst_d, "worst")):
+                    d0 = snap(from_z(exp_utility_inv(p_u, a), worst, best) * u["scale"], u,
+                              val, other)
+                    a_lo, a_hi = sorted((val, other))
+                    st.markdown(f"Coin flip: {LABELS[attr].lower()} is **{u['fmt'](other)}** "
+                                f"or **{u['fmt'](val)}** (your sure answer above). Which sure "
+                                f"{LABELS[attr].lower()} is just as good?")
+                    extra[p_u] = st.slider(f"Sure {LABELS[attr].lower()} ({int(p_u * 100)}% point)",
+                                           float(a_lo), float(a_hi), value=d0, step=u["step"],
+                                           format=u["slider"],
+                                           key=f"ce{int(p_u * 100)}_{attr}_{val}_{lo:.2f}_{hi:.2f}")
+                zs = [float(to_z(extra[0.25] / u["scale"], worst, best)), z50,
+                      float(to_z(extra[0.75] / u["scale"], worst, best))]
+                a, miss = fit_risk_parameter_points(zs, [0.25, 0.5, 0.75])
+                pts_x, pts_y = [extra[0.25], val, extra[0.75]], [0.25, 0.5, 0.75]
+                note = (f"Fitted through 3 answers: a = {a:.2f} ({risk_attitude(a)}), "
+                        f"largest miss {miss:.2f} in utility.")
+                if miss > 0.10:
+                    note += (" ⚠️ Your three answers do not lie on one smooth curve; the app uses "
+                             "the closest fit. You may want to revisit one of them.")
+                st.caption(note)
             risk[attr] = a
             zz = np.linspace(0, 1, 101)
             xs = from_z(zz, worst, best) * u["scale"]
@@ -216,7 +266,7 @@ with left:
             fig.add_scatter(x=xs, y=exp_utility(zz, a), mode="lines",
                             line=dict(color=BLUE, width=2), name="you",
                             hovertemplate="%{x:,.1f} → utility %{y:.2f}<extra></extra>")
-            fig.add_scatter(x=[val], y=[0.5], mode="markers", showlegend=False,
+            fig.add_scatter(x=pts_x, y=pts_y, mode="markers", showlegend=False,
                             marker=dict(size=10, color=BLUE, line=dict(color="#fff", width=2)),
                             hoverinfo="skip")
             style(fig, LABELS[attr], "Utility", height=210, legend=True)
@@ -239,12 +289,12 @@ with left:
         key = f"ahp_{i}_{j}"
         if key not in ss:                # set via state (no default=) so "Adjust" can change it
             ss[key] = "="
-        a, b, c = st.columns([0.85, 2.7, 0.85], vertical_alignment="center", gap="small")
-        a.markdown(f"<div style='text-align:right;font-weight:600'>{SHORT[i]}</div>",
+        a, b, c = st.columns([1.25, 2.5, 1.25], vertical_alignment="center", gap="small")
+        a.markdown(f"<div class='ahp-lbl' style='text-align:right'>{SHORT[i]}</div>",
                    unsafe_allow_html=True)
         ch = b.segmented_control(f"{LABELS[i]} vs {LABELS[j]}", AHP_OPTS, key=key,
                                  label_visibility="collapsed")
-        c.markdown(f"<div style='font-weight:600'>{SHORT[j]}</div>", unsafe_allow_html=True)
+        c.markdown(f"<div class='ahp-lbl'>{SHORT[j]}</div>", unsafe_allow_html=True)
         judgments[(i, j)] = AHP_VALS[AHP_OPTS.index(ch)] if ch else 1
     st.caption(f"Think of the full ranges: cost {fmt('cost', ranges['cost'][0])} → "
                f"{fmt('cost', ranges['cost'][1])}, overtime {ranges['overtime'][0]:.1f} h → "
@@ -298,12 +348,25 @@ util = utilities(out, ranges, risk)
 eu_k = expected_attr_utilities(util)
 EU = eu_k @ weights
 U_sims = sum(w * util[k] for w, k in zip(weights, ATTRS))
-best_i = int(np.argmax(EU))
 thr = ss.threshold / 100
+p_on_time = out["on_time"].mean(axis=1)
+meets = p_on_time >= thr
+constrained = bool(ss.hard_target and meets.any())
+
+
+def pick(scores):
+    """Best option; with the hard on-time target, only among options that meet it."""
+    return int(np.argmax(np.where(meets, scores, -np.inf))) if constrained else int(np.argmax(scores))
+
+
+best_i = pick(EU)
+# the same choice with risk-neutral curves, to explain what the risk answers changed
+EU_neutral = expected_attr_utilities(utilities(out, ranges, {k: 0.0 for k in ATTRS})) @ weights
+neutral_i = pick(EU_neutral)
 summary = pd.DataFrame({
     "Inductors": staff,
     "Score": EU * 100,
-    "P(on time)": out["on_time"].mean(axis=1),
+    "P(on time)": p_on_time,
     "Expected cost ($)": out["cost"].mean(axis=1),
     "Cost P90 ($)": np.percentile(out["cost"], 90, axis=1),
     "Expected overtime (h)": out["overtime"].mean(axis=1),
@@ -319,7 +382,8 @@ def neighbor_line(j):
     d = int(o.Inductors - rec.Inductors)
     dc = o["Expected cost ($)"] - rec["Expected cost ($)"]
     money = f"${dc:,.0f} more" if dc > 0.5 else (f"saves ${-dc:,.0f}" if dc < -0.5 else "same cost")
-    return (f"**{d:+d} people ({int(o.Inductors)}):** {money} · on time "
+    who = "person" if abs(d) == 1 else "people"
+    return (f"**{d:+d} {who} ({int(o.Inductors)}):** {money} · on time "
             f"{rec['P(on time)']:.0%} → {o['P(on time)']:.0%} · overtime "
             f"{rec['Expected overtime (h)']:.1f} → {o['Expected overtime (h)']:.1f} h")
 
@@ -359,7 +423,9 @@ with right:
 
         ok = summary[summary["P(on time)"] >= thr]
         if rec["P(on time)"] >= thr:
-            st.success(f"✅ Meets your on-time target ({thr:.0%}).")
+            st.success(f"✅ Meets your on-time target ({thr:.0%})."
+                       + (" Options below the target were ruled out." if constrained
+                          and not meets[int(np.argmax(EU))] else ""))
         elif len(ok):
             alt = ok.iloc[0]
             st.warning(f"⚠️ Below your on-time target ({thr:.0%}). "
@@ -372,7 +438,43 @@ with right:
                      "shift – allow more overtime, move volume to another shift, or open more "
                      "stations.")
 
+        # near-tie: options within 1 point of the best are practically as good
+        close = [j for j in range(len(staff)) if j != best_i
+                 and (meets[j] or not constrained)
+                 and abs(summary.Score[j] - rec.Score) <= TIE_POINTS]
+        close_ok = [j for j in close if meets[j]]
+        if not meets[best_i] and close_ok:
+            j = min(close_ok, key=lambda k: summary["Expected cost ($)"][k])
+            o = summary.iloc[j]
+            dc = o["Expected cost ($)"] - rec["Expected cost ($)"]
+            money = f"for ${dc:,.0f} more" if dc > 0.5 else (
+                f"and save ${-dc:,.0f}" if dc < -0.5 else "at the same cost")
+            st.info(f"≈ **Close call: {int(o.Inductors)} people** score almost the same "
+                    f"({o.Score:.1f} vs {rec.Score:.1f}) and meet your on-time target "
+                    f"({o['P(on time)']:.0%}) {money}. Either is a reasonable choice. "
+                    "To always prefer options that meet the target, tick the box under "
+                    "⚙️ Advanced settings → Options & on-time target.")
+        elif close:
+            ns = [str(staff[j]) for j in sorted(close)]
+            names = ns[0] if len(ns) == 1 else ", ".join(ns[:-1]) + " and " + ns[-1]
+            st.caption(f"≈ Close call: {names} people score within {TIE_POINTS:.0f} point of "
+                       f"{int(rec.Inductors)} – practically as good. The trade-offs below help "
+                       "you choose.")
+
         st.markdown(why_text())
+        if neutral_i != best_i and any(abs(a) > 0.3 for a in risk.values()):
+            n0, n1 = staff[neutral_i], int(rec.Inductors)
+            if any(a > 0.3 for a in risk.values()):
+                msg = ("A *careful* answer mostly guards against really bad days (hours of "
+                       "overtime, a very high bill). ")
+                msg += (f"Options around {n1} people rarely have such days, so small "
+                        "differences in the average count for less. If you simply want a "
+                        "bigger safety margin, give overtime more weight in step 3 or set an "
+                        "on-time target." if n1 < n0 else "More people protect you against them.")
+            else:
+                msg = "A *take a chance* answer accepts more risk of a bad day for a better average."
+            st.caption(f"ℹ️ Your risk answers move the recommendation from {n0} to {n1} people. "
+                       + msg)
         lines = [neighbor_line(j) for j in (best_i + 1, best_i - 1) if 0 <= j < len(summary)]
         st.markdown("\n".join(f"- {s}" for s in lines))
 
@@ -404,7 +506,8 @@ with t_trade:
                     line=dict(color=AXIS, width=1.5), hoverinfo="skip")
     fig.add_scatter(
         x=summary["Expected cost ($)"], y=summary["P(on time)"], mode="markers+text",
-        text=[f"{n} people" for n in staff], textposition="middle right",
+        text=[f"{n} people" if i == best_i else str(n) for i, n in enumerate(staff)],
+        textposition="middle right",
         textfont=dict(color=INK2),
         marker=dict(size=[14 if i == best_i else 10 for i in range(len(staff))],
                     color=colors, line=dict(color="#fff", width=2)),
