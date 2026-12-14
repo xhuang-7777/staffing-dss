@@ -432,7 +432,9 @@ with right:
                        f"**{int(alt.Inductors)} people** would meet it "
                        f"(on time {alt['P(on time)']:.0%}, cost ${alt['Expected cost ($)']:,.0f}).")
         else:
-            top = summary.iloc[summary["P(on time)"].idxmax()]
+            # the largest crew is the most reliable (more people never lower the on-time share);
+            # idxmax() would return the smallest crew when every option is at 0%
+            top = summary.iloc[-1]
             st.error(f"⛔ Even {int(top.Inductors)} people finish on time only "
                      f"{top['P(on time)']:.0%} of days. Adding people alone can't fix this "
                      "shift – allow more overtime, move volume to another shift, or open more "
